@@ -1,17 +1,19 @@
 @prefix prov: <http://www.w3.org/ns/prov#> .
 @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
 @prefix xsd:  <http://www.w3.org/2001/XMLSchema#> .
-@prefix acttype: <https://w3id.org/ogc/ospd/activity-type/> .
+@prefix ospd: <https://w3id.org/ogc/ospd/activity-type/> .
+@prefix acttype: <https://w3id.org/ogc/rim/activity-type/> .
+@prefix dcterms: <http://purl.org/dc/terms/> .
+@prefix p-plan: <http://purl.org/net/p-plan#> .
 @prefix ex:   <https://example.org/run/> .
 
-# A two-step run: reproject, then buffer. Activity types are OSPD activity types.
+# A run of a two-step workflow: reproject, then buffer. The workflow (a plan), its run (an
+# activity) and the runner (an agent) use the generic workflow classes; the steps are typed
+# with OSPD activity types.
 
-ex:reproject a prov:Activity ;
-    rdfs:label "Reproject green areas" ;
-    prov:type acttype:GA018 ;
-    prov:startedAtTime "2026-07-13T17:50:00Z"^^xsd:dateTime ;
-    prov:endedAtTime "2026-07-13T17:51:10Z"^^xsd:dateTime ;
-    prov:used ex:areas-wgs84 ;
+ex:run a prov:Activity ;
+    rdfs:label "Cool spots run 42" ;
+    prov:type acttype:WorkflowRun ;
     prov:wasAssociatedWith ex:runner ;
     prov:qualifiedAssociation [
         a prov:Association ;
@@ -19,10 +21,22 @@ ex:reproject a prov:Activity ;
         prov:hadPlan ex:workflow
     ] .
 
+ex:reproject a prov:Activity ;
+    rdfs:label "Reproject green areas" ;
+    prov:type ospd:GA018 ;
+    prov:startedAtTime "2026-07-13T17:50:00Z"^^xsd:dateTime ;
+    prov:endedAtTime "2026-07-13T17:51:10Z"^^xsd:dateTime ;
+    prov:used ex:areas-wgs84 ;
+    prov:wasAssociatedWith ex:runner ;
+    dcterms:isPartOf ex:run ;
+    p-plan:correspondsToStep ex:workflow-reproject .
+
 ex:buffer a prov:Activity ;
-    prov:type acttype:GA020 ;
+    prov:type ospd:GA020 ;
     prov:used ex:areas-utm32n ;
-    prov:wasAssociatedWith ex:runner .
+    prov:wasAssociatedWith ex:runner ;
+    dcterms:isPartOf ex:run ;
+    p-plan:correspondsToStep ex:workflow-buffer .
 
 ex:areas-wgs84 a prov:Entity ;
     rdfs:label "Green areas (WGS 84)" ;
@@ -36,10 +50,21 @@ ex:areas-utm32n a prov:Entity ;
 ex:areas-buffered a prov:Entity ;
     prov:wasGeneratedBy ex:buffer .
 
-ex:workflow a prov:Entity, prov:Plan ;
+ex:workflow a prov:Entity, prov:Plan, p-plan:Plan ;
+    prov:type acttype:WorkflowPlan ;
     rdfs:label "Cool spots workflow" .
 
+ex:workflow-reproject a p-plan:Step ;
+    rdfs:label "Reproject" ;
+    p-plan:isStepOfPlan ex:workflow .
+
+ex:workflow-buffer a p-plan:Step ;
+    rdfs:label "Buffer" ;
+    p-plan:isStepOfPlan ex:workflow ;
+    p-plan:isPrecededBy ex:workflow-reproject .
+
 ex:runner a prov:Agent, prov:SoftwareAgent ;
+    prov:type acttype:WorkflowRunner ;
     rdfs:label "Workflow runner" ;
     prov:actedOnBehalfOf ex:analyst .
 

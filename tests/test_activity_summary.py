@@ -30,7 +30,7 @@ def cards(page):
 
 
 def test_activity_label_or_id_and_types():
-    reproject, buffer = cards(run_as_transform(EXAMPLE))  # buffer used what reproject generated
+    run, reproject, buffer = cards(run_as_transform(EXAMPLE))  # the run first, then its steps in order
     assert 'Reproject green areas' in reproject
     # no label: falls back to the ID (a CURIE, since the graph declares the ex: prefix)
     assert re.search(r'<h2><a class="instance activity-name" href="https://example.org/run/buffer"'
@@ -41,19 +41,31 @@ def test_activity_label_or_id_and_types():
 
 
 def test_entity_and_agent_types_without_base_class():
-    reproject = cards(run_as_transform(EXAMPLE))[0]
+    reproject = cards(run_as_transform(EXAMPLE))[1]
     assert 'href="http://purl.org/dc/dcmitype/Dataset"' in reproject
     assert 'href="http://www.w3.org/ns/prov#SoftwareAgent"' in reproject
     for base in ('Activity', 'Entity', 'Agent'):
         assert f'href="http://www.w3.org/ns/prov#{base}"' not in reproject
-    assert 'following' in reproject and 'Cool spots workflow' in reproject
     assert 'on behalf of' in reproject and 'GIS analyst' in reproject
 
 
 def test_previous_and_next_link_in_page():
-    reproject, buffer = cards(run_as_transform(EXAMPLE))
-    assert 'href="#activity-2"' in reproject   # next: buffer
-    assert 'href="#activity-1"' in buffer      # previous: reproject
+    run, reproject, buffer = cards(run_as_transform(EXAMPLE))
+    assert 'href="#activity-3"' in reproject   # next: buffer
+    assert 'href="#activity-2"' in buffer      # previous: reproject
+
+
+def test_workflow_run_steps_and_plan_steps():
+    run, reproject, buffer = cards(run_as_transform(EXAMPLE))
+    assert 'href="https://w3id.org/ogc/rim/activity-type/WorkflowRun"' in run
+    steps = run.split('<dt>Steps</dt>')[1]
+    assert 'href="#activity-2"' in steps and 'href="#activity-3"' in steps
+    assert 'following' in run and 'Cool spots workflow' in run          # the plan
+    assert 'href="https://w3id.org/ogc/rim/activity-type/WorkflowRunner"' in run
+    part_of = reproject.split('<dt>Part of</dt>')[1]
+    assert 'href="#activity-1"' in part_of
+    assert '<dt>Carries out plan step</dt>' in reproject and '>Reproject<' in reproject
+    assert '<dt>Steps</dt>' not in reproject
 
 
 def test_resolved_label_shown_and_definition_is_hover():
@@ -66,7 +78,7 @@ def test_resolved_label_shown_and_definition_is_hover():
     assert 'target="_blank"' in badge.group(0)
     assert 'data-ld-uri' not in badge.group(0)  # nothing left for the browser to look up
     # GA020 was not resolved: shown by its ID, left for the browser
-    assert re.search(rf'href="{GA020}"[^>]*data-ld-uri="{GA020}"[^>]*>acttype:GA020<', page)
+    assert re.search(rf'href="{GA020}"[^>]*data-ld-uri="{GA020}"[^>]*>ospd:GA020<', page)
 
 
 def test_label_resolver_sparql_then_dereference(monkeypatch):

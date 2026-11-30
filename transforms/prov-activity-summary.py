@@ -45,6 +45,7 @@ from rdflib import BNode, Graph, Literal, URIRef
 from rdflib.namespace import DCTERMS, FOAF, RDF, RDFS, SKOS, Namespace
 
 PROV = Namespace('http://www.w3.org/ns/prov#')
+PPLAN = Namespace('http://purl.org/net/p-plan#')
 SDO = Namespace('https://schema.org/')
 SDO_HTTP = Namespace('http://schema.org/')
 
@@ -295,6 +296,20 @@ class ProvGraph:
     def following(self, a):
         return {b for b in self.activities if a in self.previous(b)} - {a}
 
+    def steps(self, a):
+        """Activities that are part of this one (e.g. the steps of a workflow run)."""
+        return ((self.subjects(a, DCTERMS.isPartOf) | self.objects(a, DCTERMS.hasPart))
+                & self.activities) - {a}
+
+    def part_of(self, a):
+        """Activities this one is part of (e.g. the workflow run of a step)."""
+        return ((self.objects(a, DCTERMS.isPartOf) | self.subjects(a, DCTERMS.hasPart))
+                & self.activities) - {a}
+
+    def plan_steps(self, a):
+        """The steps of a plan this activity carries out (p-plan:correspondsToStep)."""
+        return self.objects(a, PPLAN.correspondsToStep)
+
     def agents(self, a):
         """{agent: (roles, plans)} from direct and qualified associations."""
         result = {}
@@ -318,6 +333,7 @@ class ProvGraph:
             nodes |= set(self.types(a, PROV.Activity)) | self.used(a) | self.generated(a)
             for ag, (roles, plans) in self.agents(a).items():
                 nodes |= {ag} | roles | plans | self.on_behalf_of(ag)
+            nodes |= self.plan_steps(a)
         for n in list(nodes):
             nodes |= set(self.types(n, PROV.Entity)) | set(self.types(n, PROV.Agent))
         return nodes
@@ -337,7 +353,7 @@ class Renderer:
 
         def key(a):
             started = next(iter(pg.objects(a, PROV.startedAtTime)), None)
-            return bool(pg.previous(a)), str(started or ''), self.name(a).lower()
+            return bool(pg.part_of(a)), bool(pg.previous(a)), str(started or ''), self.name(a).lower()
 
         remaining = sorted(pg.activities, key=key)
         ordered, placed = [], set()
@@ -403,6 +419,12 @@ class Renderer:
                  for n in nodes]
         return '<ul>' + ''.join(items) + '</ul>'
 
+    def optional_row(self, title, nodes, base_class, css):
+        """A definition-list row, only when there is something to list."""
+        if not nodes:
+            return ''
+        return f'<dt>{title}</dt><dd>{self.item_list(nodes, base_class, css)}</dd>'
+
     def activity_card(self, a):
         pg = self.pg
         times = [f'{label} {html.escape(str(v))}'
@@ -437,6 +459,9 @@ class Renderer:
       <dt>Generated</dt><dd>{self.item_list(pg.generated(a), PROV.Entity, 'entity-type')}</dd>
       <dt>Previous activities</dt><dd>{self.item_list(pg.previous(a), PROV.Activity, 'activity-type', 'none')}</dd>
       <dt>Next activities</dt><dd>{self.item_list(pg.following(a), PROV.Activity, 'activity-type', 'none')}</dd>
+      {self.optional_row('Steps', pg.steps(a), PROV.Activity, 'activity-type')}
+      {self.optional_row('Part of', pg.part_of(a), PROV.Activity, 'activity-type')}
+      {self.optional_row('Carries out plan step', pg.plan_steps(a), PROV.Entity, 'entity-type')}
     </dl>
   </section>'''
 
