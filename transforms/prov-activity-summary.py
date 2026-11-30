@@ -8,10 +8,19 @@ Reads RDF (Turtle) and writes a standalone HTML page with one card per activity:
   - the previous and next activities
 
 A node's types are its prov:type values plus its rdf:type values, leaving out the PROV base
-class it is listed under (prov:Activity, prov:Entity, prov:Agent). Each type IRI is a link,
-and in the browser its label and description (shown on hover) are retrieved with the OGC
-jsonld-ui-utils library (https://github.com/ogcincubator/jsonld-ui-utils), using the
-configured resolver.
+class it is listed under (prov:Activity, prov:Entity, prov:Agent).
+
+Every resolvable reference (an http(s) IRI: types, activities, entities, agents, roles, plans)
+is shown by its label, with its definition as hover text, and links to the IRI in a new tab.
+Labels and definitions come, in order of preference, from:
+
+  1. the input graph itself;
+  2. the configured resolver, queried when the page is generated: SPARQL endpoints first,
+     then dereferencing the IRI (content negotiation for RDF), then RAINBOW proxies;
+  3. in the browser, the OGC jsonld-ui-utils library
+     (https://github.com/ogcincubator/jsonld-ui-utils), for references still unresolved.
+
+So the page shows resolved labels even where its scripts do not run.
 
 Two ways to run it:
 
@@ -28,6 +37,9 @@ Requires rdflib.
 
 import html
 import json
+import time
+import urllib.parse
+import urllib.request
 
 from rdflib import BNode, Graph, Literal, URIRef
 from rdflib.namespace import DCTERMS, FOAF, RDF, RDFS, SKOS, Namespace
@@ -37,39 +49,179 @@ SDO = Namespace('https://schema.org/')
 SDO_HTTP = Namespace('http://schema.org/')
 
 LABEL_PREDICATES = [SKOS.prefLabel, DCTERMS.title, SDO.name, SDO_HTTP.name, FOAF.name, RDFS.label]
-DESCRIPTION_PREDICATES = [SKOS.definition, DCTERMS.description, RDFS.comment,
-                          SDO.description, SDO_HTTP.description]
+# Definitions first: they are the hover text
+DEFINITION_PREDICATES = [SKOS.definition, PROV.definition, DCTERMS.description, RDFS.comment,
+                         SDO.description, SDO_HTTP.description]
 
 DEFAULT_JSONLD_UI_UTILS_URL = \
     'https://cdn.jsdelivr.net/npm/@opengeospatial/jsonld-ui-utils@0.4/dist/jsonld-ui-utils.min.js'
 # jsonld.js is a peer dependency of jsonld-ui-utils, needed to read JSON-LD responses
 DEFAULT_JSONLD_JS_URL = 'https://cdn.jsdelivr.net/npm/jsonld@8/dist/jsonld.min.js'
 
+# Hosts reserved for examples (RFC 2606): never dereferenced
+EXAMPLE_HOSTS = ('example.org', 'example.com', 'example.net')
+
+RDF_ACCEPT = ('text/turtle, application/n-triples;q=0.95, application/rdf+xml;q=0.9, '
+              'application/ld+json;q=0.8')
+RDF_FORMATS = {
+    'text/turtle': 'turtle',
+    'text/anot+turtle': 'turtle',
+    'application/x-turtle': 'turtle',
+    'application/n-triples': 'nt',
+    'application/rdf+xml': 'xml',
+    'application/ld+json': 'json-ld',
+}
+
+
+def as_list(value):
+    if not value:
+        return []
+    return [value] if isinstance(value, str) else list(value)
+
 
 def normalize_resolver(resolver):
-    """Resolver settings as a plain dict with list values.
+    """Resolver settings as a plain dict.
 
     Keys (all optional):
-      sparqlEndpoints   - SPARQL query endpoints; each is asked ``DESCRIBE <type IRI>``
-      rainbowInstances  - RAINBOW proxy base URLs; each is asked ``?uri=<type IRI>``
+      sparqlEndpoints   - SPARQL query endpoints holding labels and definitions
+      rainbowInstances  - RAINBOW proxy base URLs (asked ``?uri=<IRI>``)
+      dereference       - also dereference IRIs when generating the page (default true)
+      language          - preferred label language (default "en")
+      timeout           - seconds per request (default 5)
+      budget            - total seconds for lookups when generating the page (default 60)
     """
     resolver = dict(resolver or {})
-
-    def as_list(value):
-        if not value:
-            return []
-        return [value] if isinstance(value, str) else list(value)
-
     return {
         'sparqlEndpoints': as_list(resolver.get('sparqlEndpoints') or resolver.get('sparqlEndpoint')),
         'rainbowInstances': as_list(resolver.get('rainbowInstances') or resolver.get('rainbowInstance')),
+        'dereference': resolver.get('dereference', True) not in (False, 'false', 'no', 0),
+        'language': resolver.get('language') or 'en',
+        'timeout': float(resolver.get('timeout') or 5),
+        'budget': float(resolver.get('budget') or 60),
     }
+
+
+def is_resolvable(node):
+    return isinstance(node, URIRef) and str(node).startswith(('http://', 'https://'))
+
+
+def pick_literal(literals, language):
+    """The literal in the preferred language, else one without a language, else English, else any."""
+    def rank(lit):
+        lang = (lit.language or '').lower()
+        if lang.split('-')[0] == language:
+            return 0
+        if not lang:
+            return 1
+        if lang.split('-')[0] == 'en':
+            return 2
+        return 3
+    literals = [lit for lit in literals if isinstance(lit, Literal)]
+    return str(min(literals, key=rank)) if literals else None
+
+
+def first_by_predicate(graph, node, predicates, language):
+    for p in predicates:
+        found = pick_literal(graph.objects(node, p), language)
+        if found:
+            return found
+    return None
+
+
+class LabelResolver:
+    """Looks up labels and definitions of IRIs when the page is generated."""
+
+    def __init__(self, resolver):
+        self.settings = resolver
+        self.language = resolver['language']
+        self.deadline = time.monotonic() + resolver['budget']
+        self.documents = {}
+
+    def _time_left(self):
+        return min(self.settings['timeout'], self.deadline - time.monotonic())
+
+    def _get(self, url, accept, data=None):
+        timeout = self._time_left()
+        if timeout <= 0:
+            return None, None
+        request = urllib.request.Request(url, data=data, headers={
+            'Accept': accept, 'User-Agent': 'prov-viewers (https://github.com/ogcincubator/prov-viewers)'})
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                content_type = (response.headers.get('Content-Type') or '').split(';')[0].strip().lower()
+                return response.read(), content_type
+        except Exception:
+            return None, None
+
+    def _parse(self, body, content_type, base):
+        fmt = RDF_FORMATS.get(content_type)
+        if not body or not fmt:
+            return None
+        try:
+            return Graph().parse(data=body, format=fmt, publicID=base)
+        except Exception:
+            return None
+
+    def _from_graph(self, graph, iri):
+        if graph is None:
+            return None
+        node = URIRef(iri)
+        label = first_by_predicate(graph, node, LABEL_PREDICATES, self.language)
+        if not label:
+            return None
+        return label, first_by_predicate(graph, node, DEFINITION_PREDICATES, self.language)
+
+    def _sparql(self, endpoint, iris):
+        values = ' '.join(f'<{i}>' for i in iris)
+        predicates = ', '.join(f'<{p}>' for p in LABEL_PREDICATES + DEFINITION_PREDICATES)
+        query = (f'CONSTRUCT {{ ?s ?p ?o }} WHERE {{ VALUES ?s {{ {values} }} ?s ?p ?o . '
+                 f'FILTER(?p IN ({predicates})) }}')
+        body, content_type = self._get(endpoint, 'text/turtle, application/n-triples;q=0.9',
+                                       urllib.parse.urlencode({'query': query}).encode())
+        return self._parse(body, content_type, endpoint)
+
+    def _document(self, url):
+        if url not in self.documents:
+            self.documents[url] = self._parse(*self._get(url, RDF_ACCEPT), url)
+        return self.documents[url]
+
+    def resolve(self, iris):
+        """{iri: (label, definition)} for the IRIs that could be resolved."""
+        results = {}
+        pending = sorted({str(i) for i in iris if is_resolvable(i)})
+
+        for endpoint in self.settings['sparqlEndpoints']:
+            if not pending:
+                break
+            for start in range(0, len(pending), 50):
+                graph = self._sparql(endpoint, pending[start:start + 50])
+                for iri in pending[start:start + 50]:
+                    if found := self._from_graph(graph, iri):
+                        results[iri] = found
+            pending = [i for i in pending if i not in results]
+
+        for iri in pending:
+            host = urllib.parse.urlsplit(iri).hostname or ''
+            if host.endswith(EXAMPLE_HOSTS):
+                continue
+            found = None
+            if self.settings['dereference']:
+                found = self._from_graph(self._document(iri.split('#')[0]), iri)
+            for instance in self.settings['rainbowInstances']:
+                if found or '#' in iri:
+                    break
+                url = instance + ('&' if '?' in instance else '?') + urllib.parse.urlencode({'uri': iri})
+                found = self._from_graph(self._document(url), iri)
+            if found:
+                results[iri] = found
+        return results
 
 
 class ProvGraph:
 
-    def __init__(self, g: Graph):
+    def __init__(self, g: Graph, language='en'):
         self.g = g
+        self.language = language
         self.activities = self._find_activities()
 
     # --- graph helpers ---------------------------------------------------------------------
@@ -88,18 +240,11 @@ class ProvGraph:
             current = {s for n in current for s in self.g.subjects(p, n)}
         return current
 
-    def first_literal(self, node, predicates):
-        for p in predicates:
-            for o in self.g.objects(node, p):
-                if isinstance(o, Literal):
-                    return str(o)
-        return None
-
     def label(self, node):
-        return self.first_literal(node, LABEL_PREDICATES)
+        return first_by_predicate(self.g, node, LABEL_PREDICATES, self.language)
 
-    def description(self, node):
-        return self.first_literal(node, DESCRIPTION_PREDICATES)
+    def definition(self, node):
+        return first_by_predicate(self.g, node, DEFINITION_PREDICATES, self.language)
 
     def node_id(self, node):
         """The node's ID: a CURIE when the graph declares a matching prefix, else the full IRI."""
@@ -112,12 +257,6 @@ class ProvGraph:
         if isinstance(node, BNode):
             return '(anonymous)'
         return str(node)
-
-    def display_name(self, node):
-        return self.label(node) or self.node_id(node)
-
-    def sort_key(self, node):
-        return self.display_name(node).lower()
 
     def types(self, node, base_class):
         """prov:type and rdf:type values, without the PROV base class the node is listed under."""
@@ -172,69 +311,96 @@ class ProvGraph:
     def on_behalf_of(self, agent):
         return self.objects(agent, PROV.actedOnBehalfOf) | self.objects(agent, PROV.qualifiedDelegation, PROV.agent)
 
-    def ordered_activities(self):
-        """Activities in workflow order: each after its previous activities where possible."""
-        def key(a):
-            started = next(iter(self.objects(a, PROV.startedAtTime)), None)
-            return bool(self.previous(a)), str(started or ''), self.sort_key(a)
+    def referenced_nodes(self):
+        """Every node the page shows: activities, their agents, entities, roles, plans and types."""
+        nodes = set(self.activities)
+        for a in self.activities:
+            nodes |= set(self.types(a, PROV.Activity)) | self.used(a) | self.generated(a)
+            for ag, (roles, plans) in self.agents(a).items():
+                nodes |= {ag} | roles | plans | self.on_behalf_of(ag)
+        for n in list(nodes):
+            nodes |= set(self.types(n, PROV.Entity)) | set(self.types(n, PROV.Agent))
+        return nodes
 
-        remaining = sorted(self.activities, key=key)
+
+class Renderer:
+
+    def __init__(self, pg: ProvGraph, resolved=None):
+        self.pg = pg
+        self.resolved = resolved or {}
+        self.ordered = self._ordered_activities()
+        self.anchors = {a: f'activity-{i + 1}' for i, a in enumerate(self.ordered)}
+
+    def _ordered_activities(self):
+        """Activities in workflow order: each after its previous activities where possible."""
+        pg = self.pg
+
+        def key(a):
+            started = next(iter(pg.objects(a, PROV.startedAtTime)), None)
+            return bool(pg.previous(a)), str(started or ''), self.name(a).lower()
+
+        remaining = sorted(pg.activities, key=key)
         ordered, placed = [], set()
         while remaining:
-            ready = [a for a in remaining if self.previous(a) <= placed
-                     or not (self.previous(a) & set(remaining))]
+            ready = [a for a in remaining if pg.previous(a) <= placed
+                     or not (pg.previous(a) & set(remaining))]
             nxt = ready[0] if ready else remaining[0]  # break cycles
             ordered.append(nxt)
             placed.add(nxt)
             remaining.remove(nxt)
         return ordered
 
+    def name(self, node):
+        """Label from the graph, else from the resolver, else the ID."""
+        return (self.pg.label(node) or (self.resolved.get(str(node)) or (None,))[0]
+                or self.pg.node_id(node))
 
-class Renderer:
+    def definition(self, node):
+        resolved = self.resolved.get(str(node))
+        return self.pg.definition(node) or (resolved[1] if resolved else None)
 
-    def __init__(self, pg: ProvGraph):
-        self.pg = pg
-        self.ordered = pg.ordered_activities()
-        self.anchors = {a: f'activity-{i + 1}' for i, a in enumerate(self.ordered)}
+    def sort_key(self, node):
+        return self.name(node).lower()
 
-    def instance(self, node, css='instance'):
-        """A node's label, or its ID; links to its card when it is an activity on this page."""
-        pg = self.pg
+    def ref(self, node, css, in_page=True):
+        """A reference to a node.
+
+        An activity on this page links to its card (unless in_page is False). Any other
+        resolvable IRI links to the IRI in a new tab. The text is the label (or ID); the hover
+        text is the definition (or the IRI). Unresolved IRIs carry data-ld-uri, so the browser
+        can look them up.
+        """
         if isinstance(node, Literal):
             return f'<span class="{css} literal">{html.escape(str(node))}</span>'
-        title = pg.description(node) or (str(node) if isinstance(node, URIRef) else None)
-        attrs = f' title="{html.escape(title)}"' if title else ''
-        text = html.escape(pg.display_name(node))
-        if node in self.anchors:
-            text = f'<a href="#{self.anchors[node]}">{text}</a>'
-        return f'<span class="{css}"{attrs}>{text}</span>'
-
-    def type_badge(self, t, css):
-        """A type: a link to its IRI, resolved for a label and description in the browser."""
-        pg = self.pg
-        if isinstance(t, Literal):
-            return f'<span class="type {css} literal">{html.escape(str(t))}</span>'
-        if not isinstance(t, URIRef):
-            return ''
-        label = pg.label(t)
-        description = pg.description(t)
-        uri = html.escape(str(t))
-        return (f'<a class="type {css}{" has-local-label" if label else ""}" href="{uri}" target="_blank"'
-                f' rel="noopener" data-type-uri="{uri}" title="{html.escape(description or str(t))}">'
-                f'{html.escape(label or pg.node_id(t))}</a>')
+        if isinstance(node, BNode):
+            return f'<span class="{css}">(anonymous)</span>'
+        text = html.escape(self.name(node))
+        definition = self.definition(node)
+        title = html.escape(definition or str(node))
+        if in_page and node in self.anchors:
+            return f'<a class="{css}" href="#{self.anchors[node]}" title="{title}">{text}</a>'
+        if not is_resolvable(node):
+            return f'<span class="{css}" title="{title}">{text}</span>'
+        uri = html.escape(str(node))
+        has_label = bool(self.pg.label(node) or str(node) in self.resolved)
+        attrs = [f'class="{css}"', f'href="{uri}"', 'target="_blank"', 'rel="noopener"', f'title="{title}"']
+        if not (has_label and definition):
+            # Let the browser fill in what is missing
+            attrs.append(f'data-ld-uri="{uri}"')
+            attrs.append(f'data-has-label="{"true" if has_label else "false"}"')
+            attrs.append(f'data-has-definition="{"true" if definition else "false"}"')
+        return f'<a {" ".join(attrs)}>{text}</a>'
 
     def types(self, node, base_class, css):
-        badges = ''.join(self.type_badge(t, css) for t in self.pg.types(node, base_class))
+        badges = ''.join(self.ref(t, f'type {css}', in_page=False) for t in self.pg.types(node, base_class))
         return f'<span class="types">{badges}</span>' if badges else ''
 
     def item_list(self, nodes, base_class, css, empty='none recorded', extra=None):
-        nodes = sorted(nodes, key=self.pg.sort_key)
+        nodes = sorted(nodes, key=self.sort_key)
         if not nodes:
             return f'<span class="none">{empty}</span>'
-        items = []
-        for n in nodes:
-            items.append(f'<li>{self.instance(n)} {self.types(n, base_class, css)}'
-                         f'{extra(n) if extra else ""}</li>')
+        items = [f'<li>{self.ref(n, "instance")} {self.types(n, base_class, css)}{extra(n) if extra else ""}</li>'
+                 for n in nodes]
         return '<ul>' + ''.join(items) + '</ul>'
 
     def activity_card(self, a):
@@ -244,22 +410,25 @@ class Renderer:
                  for v in pg.objects(a, p)]
         agents = pg.agents(a)
 
+        def refs(nodes):
+            return ', '.join(self.ref(n, 'instance') for n in sorted(nodes, key=self.sort_key))
+
         def agent_extra(ag):
             roles, plans = agents[ag]
             parts = []
             if roles:
-                parts.append('as ' + ', '.join(self.instance(r) for r in sorted(roles, key=pg.sort_key)))
+                parts.append('as ' + refs(roles))
             if plans:
-                parts.append('following ' + ', '.join(self.instance(p) for p in sorted(plans, key=pg.sort_key)))
+                parts.append('following ' + refs(plans))
             if behalf := pg.on_behalf_of(ag):
-                parts.append('on behalf of ' + ', '.join(self.instance(o) for o in sorted(behalf, key=pg.sort_key)))
+                parts.append('on behalf of ' + refs(behalf))
             return f' <span class="qualifier">{"; ".join(parts)}</span>' if parts else ''
 
         types = self.types(a, PROV.Activity, 'activity-type') or \
             '<span class="types"><span class="type activity-type untyped">no activity type</span></span>'
         return f'''
   <section class="activity" id="{self.anchors[a]}">
-    <h2>{self.instance(a, 'instance activity-name')}</h2>
+    <h2>{self.ref(a, 'instance activity-name', in_page=False)}</h2>
     {types}
     {f'<p class="times">{" · ".join(times)}</p>' if times else ''}
     <dl>
@@ -275,12 +444,13 @@ class Renderer:
         n = len(self.ordered)
         cards = ''.join(self.activity_card(a) for a in self.ordered) or \
             '<p class="none">This graph contains no PROV activities.</p>'
+        browser_resolver = {k: resolver[k] for k in ('sparqlEndpoints', 'rainbowInstances')}
         return PAGE_TEMPLATE.format(
             count=f'{n} activit{"y" if n == 1 else "ies"}',
             cards=cards,
             jsonld_js_url=html.escape(jsonld_js_url),
             jsonld_ui_utils_url=html.escape(jsonld_ui_utils_url),
-            resolver_json=json.dumps(resolver).replace('</', '<\\/'),
+            resolver_json=json.dumps(browser_resolver).replace('</', '<\\/'),
         )
 
 
@@ -300,7 +470,8 @@ PAGE_TEMPLATE = '''<!DOCTYPE html>
               border-radius: 6px; padding: .9rem 1.1rem; margin: 1rem 0; }}
   .activity:target {{ box-shadow: 0 0 0 3px #e6eef8; }}
   h2 {{ font-size: 1.15rem; margin: 0 0 .4rem; }}
-  h2 a {{ color: inherit; text-decoration: none; }}
+  h2 a, h2 span {{ color: inherit; text-decoration: none; }}
+  h2 a:hover {{ text-decoration: underline; }}
   .types {{ display: inline-flex; flex-wrap: wrap; gap: .3rem; vertical-align: middle; }}
   .type {{ border-radius: 999px; padding: .1rem .6rem; font-size: .85rem; text-decoration: none;
           border: 1px solid currentColor; }}
@@ -312,28 +483,27 @@ PAGE_TEMPLATE = '''<!DOCTYPE html>
                       font-size: .95rem; font-weight: 600; padding: .2rem .75rem; }}
   .type.untyped {{ background: #888 !important; border-color: #888 !important; }}
   .type.literal {{ border-style: dashed; }}
-  .type.resource-loading {{ opacity: .6; }}
+  a.instance {{ color: var(--activity); }}
+  .resource-loading {{ opacity: .6; }}
   .times {{ color: var(--muted); font-size: .85rem; margin: .4rem 0; }}
   dl {{ display: grid; grid-template-columns: 11rem 1fr; gap: .35rem 1rem; margin: .6rem 0 0; }}
   dt {{ font-weight: 600; color: #333; }}
   dd {{ margin: 0; }}
   dd ul {{ margin: 0; padding-left: 1.1rem; }}
   dd li {{ margin-bottom: .2rem; }}
-  .instance a {{ color: var(--activity); }}
   .none {{ color: var(--muted); font-style: italic; }}
   .qualifier {{ color: var(--muted); font-size: .9rem; }}
-  [title] {{ cursor: help; }}
   footer {{ color: var(--muted); font-size: .8rem; margin-top: 2rem; }}
   @media (max-width: 40rem) {{ dl {{ grid-template-columns: 1fr; }} }}
 </style>
 </head>
 <body>
 <h1>Provenance activities</h1>
-<p class="summary">{count}, in workflow order. Types link to their definitions; hover over a type
-  for its description.</p>
+<p class="summary">{count}, in workflow order. Links open the definition of a term in a new tab;
+  hover over a term for its definition.</p>
 {cards}
-<footer>Type labels and descriptions are retrieved with
-  <a href="https://github.com/ogcincubator/jsonld-ui-utils">jsonld-ui-utils</a>
+<footer>Labels and definitions not found when this page was generated are retrieved with
+  <a href="https://github.com/ogcincubator/jsonld-ui-utils" target="_blank" rel="noopener">jsonld-ui-utils</a>
   (<span id="ld-status">loading…</span>).</footer>
 <script src="{jsonld_js_url}"></script>
 <script src="{jsonld_ui_utils_url}"></script>
@@ -345,8 +515,9 @@ PAGE_TEMPLATE = '''<!DOCTYPE html>
     'http://www.w3.org/2004/02/skos/core#prefLabel', 'http://purl.org/dc/terms/title',
     'https://schema.org/name', 'http://schema.org/name', 'http://xmlns.com/foaf/0.1/name',
     'http://www.w3.org/2000/01/rdf-schema#label'];
-  var descriptionPredicates = [
-    'http://www.w3.org/2004/02/skos/core#definition', 'http://purl.org/dc/terms/description',
+  var definitionPredicates = [
+    'http://www.w3.org/2004/02/skos/core#definition', 'http://www.w3.org/ns/prov#definition',
+    'http://purl.org/dc/terms/description',
     'http://www.w3.org/2000/01/rdf-schema#comment', 'https://schema.org/description',
     'http://schema.org/description'];
 
@@ -366,7 +537,7 @@ PAGE_TEMPLATE = '''<!DOCTYPE html>
     return best;
   }}
   function sparqlLookup(uri) {{
-    var preds = labelPredicates.concat(descriptionPredicates).map(function (p) {{ return '<' + p + '>'; }});
+    var preds = labelPredicates.concat(definitionPredicates).map(function (p) {{ return '<' + p + '>'; }});
     var query = 'SELECT ?p ?o WHERE {{ <' + uri + '> ?p ?o . FILTER(?p IN (' + preds.join(', ') + ')) }}';
     return resolver.sparqlEndpoints.reduce(function (prev, endpoint) {{
       return prev.then(function (found) {{
@@ -379,7 +550,7 @@ PAGE_TEMPLATE = '''<!DOCTYPE html>
         }}).then(function (r) {{ return r.ok ? r.json() : null; }}).then(function (data) {{
           var bindings = data && data.results ? data.results.bindings : [];
           var label = pick(bindings, labelPredicates);
-          return label ? {{uri: uri, label: label, description: pick(bindings, descriptionPredicates)}} : null;
+          return label ? {{uri: uri, label: label, description: pick(bindings, definitionPredicates)}} : null;
         }}).catch(function () {{ return null; }});
       }});
     }}, Promise.resolve(null)).then(function (found) {{
@@ -391,6 +562,8 @@ PAGE_TEMPLATE = '''<!DOCTYPE html>
   function lookup(uri) {{
     var viaLibrary = typeof jsonldUIUtils !== 'undefined'
       ? jsonldUIUtils.fetchResource(uri, {{
+          labelPredicates: labelPredicates,
+          descriptionPredicates: definitionPredicates,
           fallbackSparqlEndpoints: resolver.sparqlEndpoints,
           fallbackRainbowInstances: resolver.rainbowInstances
         }})
@@ -402,27 +575,27 @@ PAGE_TEMPLATE = '''<!DOCTYPE html>
   }}
 
   var byUri = {{}};
-  Array.prototype.forEach.call(document.querySelectorAll('[data-type-uri]'), function (el) {{
-    var uri = el.getAttribute('data-type-uri');
-    if (!/^https?:\\/\\//.test(uri)) return;
+  Array.prototype.forEach.call(document.querySelectorAll('[data-ld-uri]'), function (el) {{
+    var uri = el.getAttribute('data-ld-uri');
+    if (/^https?:\\/\\/([^/]*\\.)?example\\.(org|com|net)([/:#?]|$)/.test(uri)) return;
     (byUri[uri] = byUri[uri] || []).push(el);
   }});
   var uris = Object.keys(byUri), resolved = 0, pending = uris.length;
-  if (!pending) {{ status.textContent = 'no linked types'; return; }}
+  if (!pending) {{ status.textContent = 'nothing left to look up'; return; }}
   uris.forEach(function (uri) {{
     byUri[uri].forEach(function (el) {{ el.classList.add('resource-loading'); }});
     lookup(uri).then(function (data) {{
       resolved++;
       byUri[uri].forEach(function (el) {{
-        if (data.label && !el.classList.contains('has-local-label')) el.textContent = data.label;
-        if (data.description) el.title = data.description;
+        if (data.label && el.getAttribute('data-has-label') !== 'true') el.textContent = data.label;
+        if (data.description && el.getAttribute('data-has-definition') !== 'true') el.title = data.description;
         el.classList.add('resource-resolved');
       }});
     }}).catch(function () {{
       byUri[uri].forEach(function (el) {{ el.classList.add('resource-error'); }});
     }}).then(function () {{
       byUri[uri].forEach(function (el) {{ el.classList.remove('resource-loading'); }});
-      if (--pending === 0) status.textContent = resolved + ' of ' + uris.length + ' types resolved';
+      if (--pending === 0) status.textContent = resolved + ' of ' + uris.length + ' more terms resolved';
     }});
   }});
 }})();
@@ -432,12 +605,23 @@ PAGE_TEMPLATE = '''<!DOCTYPE html>
 '''
 
 
-def render(turtle, resolver=None, jsonld_ui_utils_url=None, jsonld_js_url=None, rdf_format='turtle'):
-    """Render the activities of an RDF document as an HTML page."""
+def render(turtle, resolver=None, jsonld_ui_utils_url=None, jsonld_js_url=None, rdf_format='turtle',
+           resolve=True):
+    """Render the activities of an RDF document as an HTML page.
+
+    With resolve=True, labels and definitions missing from the graph are looked up with the
+    resolver while the page is generated.
+    """
     if isinstance(turtle, bytes):
         turtle = turtle.decode('utf-8')
-    g = Graph().parse(data=turtle, format=rdf_format)
-    return Renderer(ProvGraph(g)).page(normalize_resolver(resolver),
+    settings = normalize_resolver(resolver)
+    pg = ProvGraph(Graph().parse(data=turtle, format=rdf_format), settings['language'])
+    resolved = {}
+    if resolve:
+        missing = [n for n in pg.referenced_nodes()
+                   if is_resolvable(n) and not (pg.label(n) and pg.definition(n))]
+        resolved = LabelResolver(settings).resolve(missing)
+    return Renderer(pg, resolved).page(settings,
                                        jsonld_ui_utils_url or DEFAULT_JSONLD_UI_UTILS_URL,
                                        jsonld_js_url or DEFAULT_JSONLD_JS_URL)
 
@@ -468,16 +652,23 @@ elif __name__ == '__main__':
     parser.add_argument('-o', '--output', help='HTML file to write (default: stdout)')
     parser.add_argument('-f', '--format', default='turtle', help='rdflib input format (default: turtle)')
     parser.add_argument('--sparql-endpoint', action='append', default=[],
-                        help='SPARQL endpoint for type labels and descriptions (repeatable)')
+                        help='SPARQL endpoint for labels and definitions (repeatable)')
     parser.add_argument('--rainbow-instance', action='append', default=[],
-                        help='RAINBOW proxy for type labels and descriptions (repeatable)')
+                        help='RAINBOW proxy for labels and definitions (repeatable)')
+    parser.add_argument('--no-dereference', action='store_true',
+                        help='do not dereference IRIs while generating the page')
+    parser.add_argument('--offline', action='store_true',
+                        help='no lookups while generating the page (the browser still looks them up)')
+    parser.add_argument('--language', default='en', help='preferred label language (default: en)')
     parser.add_argument('--jsonld-ui-utils-url', help='URL of jsonld-ui-utils.min.js')
     args = parser.parse_args()
 
     with open(args.input, encoding='utf-8') as f:
-        result = render(f.read(), rdf_format=args.format,
+        result = render(f.read(), rdf_format=args.format, resolve=not args.offline,
                         resolver={'sparqlEndpoints': args.sparql_endpoint,
-                                  'rainbowInstances': args.rainbow_instance},
+                                  'rainbowInstances': args.rainbow_instance,
+                                  'dereference': not args.no_dereference,
+                                  'language': args.language},
                         jsonld_ui_utils_url=args.jsonld_ui_utils_url)
     if args.output:
         with open(args.output, 'w', encoding='utf-8') as f:

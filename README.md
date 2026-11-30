@@ -16,21 +16,41 @@ activity card shows:
   this activity `prov:wasInformedBy` it, or used an entity it generated.
 
 A node's types are its `prov:type` and `rdf:type` values, without the PROV base class it is listed
-under (`prov:Activity`, `prov:Entity`, `prov:Agent`). Each type is a link to its IRI. In the
-browser, the page retrieves each type's label and description (shown on hover) with the OGC
-[jsonld-ui-utils](https://github.com/ogcincubator/jsonld-ui-utils) library: it dereferences the
-type IRI, then tries the configured resolvers.
+under (`prov:Activity`, `prov:Entity`, `prov:Agent`).
+
+Every resolvable reference (an `http(s)` IRI: types, and activities, entities, agents, roles and
+plans) is shown by its **label**, with its **definition** as hover text, and **links to the IRI in a
+new tab**. References to activities on the page link to their card instead. Labels and definitions
+come, in order of preference, from:
+
+1. **the input graph** itself;
+2. **the resolver, while the page is generated**: the configured SPARQL endpoints (one query for all
+   the page's IRIs), then dereferencing each remaining IRI with content negotiation for RDF, then
+   any RAINBOW proxies. The results are written into the HTML, so labels and definitions show even
+   where the page's scripts do not run;
+3. **the browser**, for anything still missing, using the OGC
+   [jsonld-ui-utils](https://github.com/ogcincubator/jsonld-ui-utils) library with the same resolver.
+
+Labels are taken from `skos:prefLabel`, `dcterms:title`, `schema:name`, `foaf:name` or
+`rdfs:label`; definitions from `skos:definition`, `prov:definition`, `dcterms:description`,
+`rdfs:comment` or `schema:description`. IRIs on the example hosts (`example.org`, `.com`, `.net`)
+are never looked up. Without a label, a reference shows its ID (a CURIE when the input declares
+the prefix); without a definition, its hover text is the IRI.
 
 ### Resolver
 
 The resolver is a parameter, with these optional keys:
 
-| Key | Meaning |
-|---|---|
-| `sparqlEndpoints` | SPARQL query endpoint(s) holding the type definitions (e.g. a vocabulary register's triplestore) |
-| `rainbowInstances` | [RAINBOW](https://github.com/ogcincubator/rainbow) proxy base URL(s) |
+| Key | Default | Meaning |
+|---|---|---|
+| `sparqlEndpoints` | none | SPARQL query endpoint(s) holding labels and definitions (e.g. a vocabulary register's triplestore) |
+| `rainbowInstances` | none | [RAINBOW](https://github.com/ogcincubator/rainbow) proxy base URL(s) |
+| `dereference` | `true` | Dereference IRIs while generating the page |
+| `language` | `en` | Preferred language for labels and definitions |
+| `timeout` | `5` | Seconds per request while generating the page |
+| `budget` | `60` | Total seconds for lookups while generating the page; anything left is looked up in the browser |
 
-> jsonld-ui-utils up to 0.4.4 aborts a lookup when a type IRI dereferences to JSON-LD, before
+> jsonld-ui-utils up to 0.4.4 aborts a lookup when an IRI dereferences to JSON-LD, before
 > reaching its SPARQL fallback. Until a release fixes this, the page queries the configured SPARQL
 > endpoints itself when the library's lookup fails.
 
@@ -72,7 +92,9 @@ python transforms/prov-activity-summary.py examples/processing-run.ttl -o summar
 ```
 
 `--sparql-endpoint` and `--rainbow-instance` can be repeated; `-f` sets the rdflib input format
-(default `turtle`).
+(default `turtle`); `--language` sets the preferred label language. `--no-dereference` skips
+dereferencing IRIs, and `--offline` skips all lookups while generating the page (the browser still
+looks them up).
 
 ## Tests
 
