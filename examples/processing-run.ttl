@@ -1,0 +1,47 @@
+@prefix prov: <http://www.w3.org/ns/prov#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix xsd:  <http://www.w3.org/2001/XMLSchema#> .
+@prefix acttype: <https://w3id.org/ogc/ospd/activity-type/> .
+@prefix ex:   <https://example.org/run/> .
+
+# A two-step run: reproject, then buffer. Activity types are OSPD activity types.
+
+ex:reproject a prov:Activity ;
+    rdfs:label "Reproject green areas" ;
+    prov:type acttype:GA018 ;
+    prov:startedAtTime "2026-07-13T17:50:00Z"^^xsd:dateTime ;
+    prov:endedAtTime "2026-07-13T17:51:10Z"^^xsd:dateTime ;
+    prov:used ex:areas-wgs84 ;
+    prov:wasAssociatedWith ex:runner ;
+    prov:qualifiedAssociation [
+        a prov:Association ;
+        prov:agent ex:runner ;
+        prov:hadPlan ex:workflow
+    ] .
+
+ex:buffer a prov:Activity ;
+    prov:type acttype:GA020 ;
+    prov:used ex:areas-utm32n ;
+    prov:wasAssociatedWith ex:runner .
+
+ex:areas-wgs84 a prov:Entity ;
+    rdfs:label "Green areas (WGS 84)" ;
+    prov:type <http://purl.org/dc/dcmitype/Dataset> .
+
+ex:areas-utm32n a prov:Entity ;
+    rdfs:label "Green areas (UTM 32N)" ;
+    prov:type <http://purl.org/dc/dcmitype/Dataset> ;
+    prov:wasGeneratedBy ex:reproject .
+
+ex:areas-buffered a prov:Entity ;
+    prov:wasGeneratedBy ex:buffer .
+
+ex:workflow a prov:Entity, prov:Plan ;
+    rdfs:label "Cool spots workflow" .
+
+ex:runner a prov:Agent, prov:SoftwareAgent ;
+    rdfs:label "Workflow runner" ;
+    prov:actedOnBehalfOf ex:analyst .
+
+ex:analyst a prov:Agent, prov:Person ;
+    rdfs:label "GIS analyst" .
