@@ -6,9 +6,8 @@ import { GA018, GA020, PROCESSING_RUN } from './fixtures.ts';
 
 const candidate = (content: string | null, type = 'text/turtle') => ({ type, content, url: null, label: 'ttl' });
 
-async function mount(content: string) {
+async function mount(content: string, el = document.createElement('div')) {
   const plugin = new ProvActivityPlugin([candidate(content)], { bblock: null, viewerConfig: null });
-  const el = document.createElement('div');
   document.body.appendChild(el);
   await plugin.render(el);
   return el.shadowRoot!;
@@ -61,6 +60,13 @@ describe('plugin wiring', () => {
     expect(run.textContent).toContain('Cool spots workflow');
     expect(reproject.textContent).toContain('GIS analyst');
     expect(root.querySelector('style')!.textContent).toContain('.activity');
+  });
+
+  it('scrolls inside the fixed-size box the host provides instead of overflowing it', async () => {
+    const el = document.createElement('div');
+    el.style.height = '300px';
+    await mount(PROCESSING_RUN, el);
+    expect(el.style.overflow).toBe('auto');
   });
 
   it('scrolls to the card on in-page links instead of changing the hash', async () => {

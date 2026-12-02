@@ -39,6 +39,9 @@ export class ProvActivityPlugin implements ViewPluginInstance {
 
   async render(el: HTMLElement): Promise<void> {
     if (!this.model) return;
+    // The host gives us a fixed-height box (and a full-height one in full screen) that doesn't
+    // scroll by itself: scroll within it. Inline, so no host CSS can override it.
+    el.style.overflow = 'auto';
     // A shadow root keeps this plugin's CSS from leaking into (or being affected by) the host
     const root = el.shadowRoot ?? el.attachShadow({ mode: 'open' });
     root.replaceChildren();
