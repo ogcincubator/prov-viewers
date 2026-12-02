@@ -96,12 +96,37 @@ python transforms/prov-activity-summary.py examples/processing-run.ttl -o summar
 dereferencing IRIs, and `--offline` skips all lookups while generating the page (the browser still
 looks them up).
 
+## Viewer plugin (`plugin/`)
+
+The same summary as an [OGC Blocks viewer](https://github.com/opengeospatial/bblocks-viewer) view
+plugin: a "PROV activities" tab on any Turtle example snippet or transform output that contains PROV
+activities. It draws the cards straight into the viewer (no iframe) and looks up missing labels and
+definitions in the browser. It is independent of the transform, which stays as it is: use the
+transform for static HTML (labels resolved when the page is generated), the plugin for the viewer.
+
+Declare it in a register's `bblocks-config.yaml`:
+
+```yaml
+viewer:
+  view-plugins:
+    - url: https://cdn.jsdelivr.net/gh/ogcincubator/prov-viewers@dist/index.js
+      export: ProvActivityPlugin
+```
+
+Label lookups use the viewer's own fallback endpoints (`bblocksFallbackSparqlEndpoints` and
+`bblocksFallbackRainbowInstances` in its runtime config), after trying to dereference each IRI.
+See [plugin/README.md](plugin/README.md) for how it is built and how it relates to the transform.
+
 ## Tests
 
 ```bash
 pip install rdflib pytest
-python -m pytest tests
+python -m pytest tests          # transform
+
+cd plugin && npm install && npm test   # viewer plugin
 ```
+
+Both read the fixtures in `examples/`.
 
 ## License
 
