@@ -44,8 +44,8 @@ jobs:
           git push origin dist-publish:dist --force
 
       - name: Purge jsDelivr cache
+        working-directory: /tmp/dist-out
         run: |
-          cd /tmp/dist-out
           for f in $(find . -type f); do
             curl -fsS "https://purge.jsdelivr.net/gh/${GITHUB_REPOSITORY}@dist/${f#./}" || true
           done
